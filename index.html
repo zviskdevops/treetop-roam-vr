@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Treetop Roam VR</title>
+<script type="importmap">
+{ "imports": { "three": "https://cdnjs.cloudflare.com/ajax/libs/three.js/0.186.0/three.module.min.js" } }
+</script>
+<style>
+html, body { margin: 0; height: 100%; background: #1a1020; overflow: hidden; font-family: system-ui, Arial, sans-serif; color: #fff; }
+canvas { display: block; }
+#menu { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 16px; text-align: center; background: radial-gradient(ellipse at center, rgba(30,60,30,.88), rgba(8,12,6,.96)); z-index: 2; }
+#menu.hidden { display: none; }
+h1 { margin: 0; font-size: clamp(2.2rem, 9vw, 4.5rem); letter-spacing: .04em; background: linear-gradient(90deg, #9cff6a, #ffd23b, #ff9a5a); -webkit-background-clip: text; background-clip: text; color: transparent; }
+p { margin: 0; max-width: 560px; line-height: 1.5; opacity: .92; }
+button { font-size: 1.2rem; font-weight: 700; padding: 14px 28px; border-radius: 12px; border: 0; cursor: pointer; color: #fff; min-width: 260px; }
+#vrBtn { background: #3c9a3c; }
+#vrBtn:disabled { background: #444; cursor: not-allowed; opacity: .6; }
+#playBtn { background: #c8742a; }
+#note, .keys { font-size: .88rem; opacity: .7; }
+#hud { position: fixed; top: 12px; left: 12px; font-size: 1.3rem; font-weight: 700; background: rgba(0,0,0,.45); padding: 8px 14px; border-radius: 10px; display: none; z-index: 1; }
+#banner { position: fixed; top: 40%; left: 50%; transform: translate(-50%, -50%); font-size: clamp(1.6rem, 6vw, 3rem); font-weight: 800; color: #ffd23b; text-shadow: 0 3px 0 #000; display: none; z-index: 1; text-align: center; }
+</style>
+</head>
+<body>
+<div id="menu">
+    <h1>TREETOP ROAM</h1>
+    <p>A big forest to explore however you like. <b>No joystick:</b> put your hands on the ground and push to move. Push hard and let go to fling yourself into the air, and grab trees, rocks and platforms to climb.</p>
+    <p>Find all the glowing 💎 gems hidden around the world. Some are on the treetops!</p>
+    <button id="vrBtn" disabled>🥽 Play in VR</button>
+    <button id="playBtn">🖱️ Explore on computer</button>
+    <p id="note">Looking for a VR headset…</p>
+    <p class="keys">Computer controls: click to look around with the mouse · WASD = walk · Space = jump · Esc = let go of the mouse</p>
+</div>
+<div id="hud">💎 0 / 0</div>
+<div id="banner"></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ───────── settings for the hand movement ─────────
+const HAND_R = 0.07;      // size of each hand's touch ball
+const STICK = 0.03;       // how far you can lift a hand before it lets go
+const FLING = 1.2;        // extra boost when you let go
+const MAX_SPEED = 7.5;    // fastest fling
+const GRAVITY = 9.8;
+const SINK = 0.7;         // makes you shorter than real life so your hands reach the ground
+const HEAD_R = 0.22;
+const STEP = 0.45;
+const SPAWN = new THREE.Vector3(0, 0, 6);
+
+// repeatable random numbers so the world is the same every time
+let seed = 1234;
+const rnd = () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const R = (a, b) => a + rnd() * (b - a);
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+
+// ───────── renderer / scene ─────────
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xffbf8c, 35, 140);
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.05, 450);
+const dolly = new THREE.Group();          // the player: moving this moves you
+dolly.position.copy(SPAWN);
+dolly.add(camera); camera.position.set(0, 1.6, 0);
+scene.add(dolly);
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+const sky = new THREE.Mesh(new THREE.SphereGeometry(300, 32, 16), new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    vertexShader: 'varying vec3 vP; void main(){ vP = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'varying vec3 vP; void main(){ float h = vP.y; vec3 top = vec3(.32,.52,.95), mid = vec3(1.,.75,.55); vec3 c = h > 0. ? mix(mid, top, pow(h, .55)) : mid; gl_FragColor = vec4(c, 1.); }',
+}));
+scene.add(sky);
+scene.add(new THREE.HemisphereLight(0xcfe4ff, 0x5a4030, 1.2));
+const sun = new THREE.DirectionalLight(0xfff0d0, 1.5); sun.position.set(30, 50, 20); scene.add(sun);
+
+// ───────── colliders (things you can touch) ─────────
+const boxes = [], cyls = [], spheres = [];
+const lam = c => new THREE.MeshLambertMaterial({ color: c, flatShading: true });
+function addBox(x, y, z, sx, sy, sz, mat) {
+    boxes.push({ min: V(x - sx / 2, y - sy / 2, z - sz / 2), max: V(x + sx / 2, y + sy / 2, z + sz / 2) });
+    if (mat) { const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat); m.position.set(x, y, z); scene.add(m); return m; }
+}
+
+// ground
+const groundGeo = new THREE.PlaneGeometry(170, 170, 50, 50);
+const gc = [], baseG = new THREE.Color(0x5fae4a);
+for (let i = 0; i < groundGeo.attributes.position.count; i++) { const c = baseG.clone().offsetHSL(R(-0.03, 0.03), 0, R(-0.06, 0.05)); gc.push(c.r, c.g, c.b); }
+groundGeo.setAttribute('color', new THREE.Float32BufferAttribute(gc, 3));
+const ground = new THREE.Mesh(groundGeo, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }));
+ground.rotation.x = -Math.PI / 2; scene.add(ground);
+
+// invisible walls at the edge of the world, with mountains behind them
+const E = 75;
+addBox(0, 15, -E, 2 * E, 30, 2); addBox(0, 15, E, 2 * E, 30, 2); addBox(-E, 15, 0, 2, 30, 2 * E); addBox(E, 15, 0, 2, 30, 2 * E);
+for (let i = 0; i < 28; i++) {
+    const a = i / 28 * Math.PI * 2, d = R(95, 120), h = R(25, 55);
+    const m = new THREE.Mesh(new THREE.ConeGeometry(R(18, 30), h, 6), lam(new THREE.Color().setHSL(0.33 + R(-0.05, 0.05), 0.25, R(0.25, 0.38))));
+    m.position.set(Math.cos(a) * d, h / 2 - 2, Math.sin(a) * d); scene.add(m);
+}
+
+// trees
+const leafCols = [0x3f8f3a, 0x5aa33f, 0x2f7a48, 0x7ab340];
+const trunkMat = lam(0x7a4e2d);
+const trees = [];
+for (let i = 0; i < 70; i++) {
+    let x, z;
+    do { x = R(-66, 66); z = R(-66, 66); } while (Math.hypot(x - SPAWN.x, z - SPAWN.z) < 8 || Math.hypot(x, z + 14) < 7);
+    const h = R(4, 9), r = R(0.3, 0.55), cr = R(1.6, 2.8);
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.8, r, h, 7), trunkMat); trunk.position.set(x, h / 2, z); scene.add(trunk);
+    cyls.push({ x, z, r, y0: 0, y1: h });
+    const cy = h + cr * 0.6;
+    const leaves = new THREE.Mesh(new THREE.IcosahedronGeometry(cr, 1), lam(leafCols[i % 4])); leaves.position.set(x, cy, z); scene.add(leaves);
+    spheres.push({ c: V(x, cy, z), r: cr });
+    trees.push({ x, z, h, top: cy + cr });
+}
+// rocks
+const rockMat = lam(0x8a8f99);
+const rocks = [];
+for (let i = 0; i < 30; i++) {
+    let x, z;
+    do { x = R(-64, 64); z = R(-64, 64); } while (Math.hypot(x - SPAWN.x, z - SPAWN.z) < 5);
+    const r = R(0.6, 1.9), y = r * 0.35;
+    const m = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 0), rockMat); m.position.set(x, y, z); m.rotation.set(R(0, 3), R(0, 3), 0); scene.add(m);
+    spheres.push({ c: V(x, y, z), r }); rocks.push({ x, z, top: y + r });
+}
+// treehouse platforms
+const woodMat = lam(0xb07a45);
+const platforms = [];
+trees.filter((_, i) => i % 7 === 0).forEach(t => {
+    const y = t.h * 0.6;
+    addBox(t.x, y, t.z, 3.2, 0.25, 3.2, woodMat);
+    platforms.push(V(t.x + 1, y + 0.13, t.z + 1));
+});
+// spiral climbing tower in the middle
+const towerTop = V(0, 0, -14);
+for (let i = 0; i < 14; i++) {
+    const a = i * 0.8, y = 0.8 + i * 1.1;
+    addBox(Math.cos(a) * 2.5, y, -14 + Math.sin(a) * 2.5, 1.6, 0.5, 1.6, lam(new THREE.Color().setHSL(i / 14, 0.65, 0.55)));
+}
+addBox(0, 16.6, -14, 3, 0.4, 3, lam(0xffd23b)); towerTop.y = 16.8;
+const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 2.5), lam(0xffffff)); pole.position.set(1.2, 18, -14.8); scene.add(pole);
+const flag = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.55), new THREE.MeshLambertMaterial({ color: 0xff4d6d, side: THREE.DoubleSide })); flag.position.set(1.65, 18.9, -14.8); scene.add(flag);
+// floating stepping stones
+const stones = [];
+for (let i = 0; i < 12; i++) {
+    const p = V(6 + i * 2.2, 0.6 + i * 0.55, 4 - i * 1.2);
+    addBox(p.x, p.y, p.z, 1.2, 0.3, 1.2, lam(0x9a8fd0)); stones.push(p.clone().setY(p.y + 0.15));
+}
+
+// ───────── gems to find ─────────
+const gemSpots = [V(0, 0, 2), V(2.5, 0, 4), V(-2.5, 0, 4), towerTop.clone(), stones[stones.length - 1], ...platforms];
+trees.filter((_, i) => i % 9 === 4).forEach(t => gemSpots.push(V(t.x, t.top, t.z)));
+rocks.filter((_, i) => i % 5 === 0).forEach(r => gemSpots.push(V(r.x, r.top, r.z)));
+const gemGeo = new THREE.OctahedronGeometry(0.18);
+const gems = gemSpots.map((p, i) => {
+    const m = new THREE.Mesh(gemGeo, new THREE.MeshLambertMaterial({ color: i % 2 ? 0x6ff3ff : 0xd27aff, emissive: i % 2 ? 0x1a8a9a : 0x6a2a9a }));
+    m.position.copy(p).add(V(0, 0.45, 0)); scene.add(m);
+    return { m, found: false, ph: R(0, 6) };
+});
+let found = 0;
+
+// ───────── collision maths ─────────
+// Pushes point p out of everything solid. Returns true if it had to move it.
+function pushOut(p, r) {
+    let moved = false;
+    for (let it = 0; it < 2; it++) {
+        if (p.y < r) { p.y = r; moved = true; }
+        for (const b of boxes) {
+            if (p.x < b.min.x - r || p.x > b.max.x + r || p.y < b.min.y - r || p.y > b.max.y + r || p.z < b.min.z - r || p.z > b.max.z + r) continue;
+            const cx = Math.min(Math.max(p.x, b.min.x), b.max.x), cy = Math.min(Math.max(p.y, b.min.y), b.max.y), cz = Math.min(Math.max(p.z, b.min.z), b.max.z);
+            const dx = p.x - cx, dy = p.y - cy, dz = p.z - cz, d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= r * r) continue;
+            if (d2 > 1e-10) { const d = Math.sqrt(d2), k = (r - d) / d; p.x += dx * k; p.y += dy * k; p.z += dz * k; }
+            else {
+                const o = [p.x - b.min.x, b.max.x - p.x, p.y - b.min.y, b.max.y - p.y, p.z - b.min.z, b.max.z - p.z];
+                let m = 0; for (let i = 1; i < 6; i++) if (o[i] < o[m]) m = i;
+                if (m === 0) p.x = b.min.x - r; else if (m === 1) p.x = b.max.x + r; else if (m === 2) p.y = b.min.y - r;
+                else if (m === 3) p.y = b.max.y + r; else if (m === 4) p.z = b.min.z - r; else p.z = b.max.z + r;
+            }
+            moved = true;
+        }
+        for (const c of cyls) {
+            if (p.y < c.y0 - r || p.y > c.y1 + r) continue;
+            const dx = p.x - c.x, dz = p.z - c.z, d = Math.hypot(dx, dz);
+            if (d >= c.r + r) continue;
+            if (p.y > c.y1 && d < c.r) p.y = c.y1 + r;
+            else if (d > 1e-6) { const k = (c.r + r) / d; p.x = c.x + dx * k; p.z = c.z + dz * k; }
+            else p.x = c.x + c.r + r;
+            moved = true;
+        }
+        for (const s of spheres) {
+            const dx = p.x - s.c.x, dy = p.y - s.c.y, dz = p.z - s.c.z, d = Math.hypot(dx, dy, dz), rr = s.r + r;
+            if (d >= rr) continue;
+            if (d > 1e-6) { const k = rr / d; p.x = s.c.x + dx * k; p.y = s.c.y + dy * k; p.z = s.c.z + dz * k; }
+            else p.y = s.c.y + rr;
+            moved = true;
+        }
+    }
+    return moved;
+}
+// The highest thing you could be standing on at (x, z).
+function groundHeightAt(x, z, feet) {
+    let h = 0; const lim = feet + STEP;
+    for (const b of boxes) if (x >= b.min.x && x <= b.max.x && z >= b.min.z && z <= b.max.z && b.max.y <= lim && b.max.y > h) h = b.max.y;
+    for (const c of cyls) if ((x - c.x) ** 2 + (z - c.z) ** 2 <= c.r * c.r && c.y1 <= lim && c.y1 > h) h = c.y1;
+    for (const s of spheres) {
+        const d2 = (x - s.c.x) ** 2 + (z - s.c.z) ** 2;
+        if (d2 < s.r * s.r) { const top = s.c.y + Math.sqrt(s.r * s.r - d2); if (top <= lim && top > h) h = top; }
+    }
+    return h;
+}
+
+// ───────── sound ─────────
+let ac = null, master = null, noiseBuf = null;
+function initAudio() {
+    if (ac) { ac.resume(); return; }
+    try {
+        ac = new (window.AudioContext || window.webkitAudioContext)();
+        master = ac.createGain(); master.gain.value = 0.6; master.connect(ac.destination);
+        noiseBuf = ac.createBuffer(1, ac.sampleRate * 0.3, ac.sampleRate);
+        const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { ac = null; }
+}
+function tap(pitch) {
+    if (!ac) return;
+    const t = ac.currentTime, s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+    s.buffer = noiseBuf; f.type = 'bandpass'; f.frequency.value = pitch; f.Q.value = 2;
+    g.gain.setValueAtTime(0.5, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+    s.connect(f).connect(g).connect(master); s.start(t); s.stop(t + 0.1);
+}
+function chime() {
+    if (!ac) return;
+    [880, 1175, 1568].forEach((fr, i) => {
+        const t = ac.currentTime + i * 0.07, o = ac.createOscillator(), g = ac.createGain();
+        o.type = 'triangle'; o.frequency.value = fr;
+        g.gain.setValueAtTime(0.2, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+        o.connect(g).connect(master); o.start(t); o.stop(t + 0.32);
+    });
+}
+
+// ───────── hands ─────────
+const handMat = lam(0xf4c27a);
+const hands = {};
+for (const side of ['left', 'right']) {
+    const mesh = new THREE.Group();
+    const palm = new THREE.Mesh(new THREE.SphereGeometry(HAND_R, 14, 10), handMat); palm.scale.set(1, 0.7, 1.2); mesh.add(palm);
+    mesh.visible = false; scene.add(mesh);
+    hands[side] = { side, ctrl: null, source: null, mesh, desired: V(), contact: V(), touch: false };
+}
+[0, 1].forEach(i => {
+    const c = renderer.xr.getController(i); dolly.add(c);
+    c.addEventListener('connected', e => { const h = hands[e.data.handedness === 'left' ? 'left' : 'right']; h.ctrl = c; h.source = e.data; h.mesh.visible = true; });
+    c.addEventListener('disconnected', () => { for (const h of Object.values(hands)) if (h.ctrl === c) { h.ctrl = null; h.touch = false; h.mesh.visible = false; } });
+});
+function buzz(h, s, ms) { const a = h.source && h.source.gamepad && h.source.gamepad.hapticActuators && h.source.gamepad.hapticActuators[0]; if (a && a.pulse) a.pulse(s, ms); }
+
+// gem counter on your left wrist
+const wristCanvas = document.createElement('canvas'); wristCanvas.width = 256; wristCanvas.height = 128;
+const wristTex = new THREE.CanvasTexture(wristCanvas); wristTex.colorSpace = THREE.SRGBColorSpace;
+const wrist = new THREE.Mesh(new THREE.PlaneGeometry(0.14, 0.07), new THREE.MeshBasicMaterial({ map: wristTex, transparent: true }));
+wrist.position.set(0, 0.05, 0.1); wrist.rotation.x = -0.8; hands.left.mesh.add(wrist);
+const hudEl = document.getElementById('hud'), banner = document.getElementById('banner');
+function drawCount() {
+    const g = wristCanvas.getContext('2d');
+    g.clearRect(0, 0, 256, 128);
+    g.fillStyle = 'rgba(10,20,10,.8)'; g.beginPath(); g.roundRect(4, 4, 248, 120, 24); g.fill();
+    g.fillStyle = found === gems.length ? '#ffd23b' : '#fff'; g.font = 'bold 52px Arial'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(found === gems.length ? 'ALL FOUND!' : `💎 ${found}/${gems.length}`, 128, 66);
+    wristTex.needsUpdate = true;
+    hudEl.textContent = `💎 ${found} / ${gems.length}`;
+}
+drawCount();
+let bannerTimer = 0;
+function showBanner(text, secs) { banner.textContent = text; banner.style.display = 'block'; bannerTimer = secs; }
+
+// ───────── movement ─────────
+const vel = V(), history = [];
+let grounded = true;
+const tmp = V(), tmp2 = V(), move = V(), head = V(), qTmp = new THREE.Quaternion();
+
+function respawn() { dolly.position.copy(SPAWN); vel.set(0, 0, 0); history.length = 0; for (const h of Object.values(hands)) h.touch = false; }
+
+function bodyConstraints(dt, holding) {
+    dolly.updateMatrixWorld(true);
+    head.copy(camera.position); dolly.localToWorld(head);
+    tmp.copy(head);
+    if (pushOut(tmp, HEAD_R)) {
+        tmp2.subVectors(tmp, head); dolly.position.add(tmp2); head.add(tmp2);
+        const n = tmp2.normalize(), vn = vel.dot(n); if (vn < 0) vel.addScaledVector(n, -vn);
+    }
+    const feet = dolly.position.y + SINK, surf = groundHeightAt(head.x, head.z, feet);
+    if (feet < surf) { dolly.position.y = surf - SINK; if (vel.y < 0) vel.y = 0; }
+    grounded = dolly.position.y + SINK - surf < 0.03;
+    if (grounded && !holding) { const f = Math.exp(-6 * dt); vel.x *= f; vel.z *= f; }
+    if (dolly.position.y < -30) respawn();
+    dolly.updateMatrixWorld(true);
+}
+
+// VR: you move by pushing the world with your hands
+function vrMove(dt) {
+    const wasHolding = hands.left.touch || hands.right.touch;
+    if (!wasHolding) {
+        vel.y = Math.max(vel.y - GRAVITY * dt, -14);
+        dolly.position.addScaledVector(vel, dt);
+    }
+    dolly.updateMatrixWorld(true);
+    move.set(0, 0, 0); let n = 0;
+    for (const h of Object.values(hands)) {
+        if (!h.ctrl) { h.touch = false; continue; }
+        h.ctrl.getWorldPosition(h.desired);
+        if (h.touch) {
+            // hand is stuck to the surface: the world stays put, so your body moves instead
+            tmp.copy(h.desired);
+            if (pushOut(tmp, HAND_R + STICK)) { move.add(tmp2.subVectors(h.contact, h.desired)); n++; }
+            else h.touch = false;
+        }
+        if (!h.touch) {
+            tmp.copy(h.desired);
+            if (pushOut(tmp, HAND_R)) {
+                h.touch = true; h.contact.copy(tmp); move.add(tmp2.subVectors(tmp, h.desired)); n++;
+                tap(300 + Math.random() * 300); buzz(h, 0.35, 30);
+            }
+        }
+    }
+    if (n) {
+        move.divideScalar(n); dolly.position.add(move);
+        history.push(move.clone().divideScalar(dt)); if (history.length > 6) history.shift();
+        vel.set(0, 0, 0);
+    } else if (wasHolding) {
+        // you just let go: fling!
+        if (history.length) {
+            vel.set(0, 0, 0); history.forEach(v => vel.add(v)); vel.divideScalar(history.length).multiplyScalar(FLING);
+            if (vel.length() > MAX_SPEED) vel.setLength(MAX_SPEED);
+        }
+        history.length = 0;
+    }
+    bodyConstraints(dt, n > 0);
+    for (const h of Object.values(hands)) {
+        if (!h.ctrl) continue;
+        if (h.touch) h.mesh.position.copy(h.contact); else h.ctrl.getWorldPosition(h.mesh.position);
+        h.ctrl.getWorldQuaternion(qTmp); h.mesh.quaternion.copy(qTmp);
+    }
+}
+
+// Computer: walk with WASD, look with the mouse
+const keys = {};
+let yaw = 0, pitch = 0;
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+renderer.domElement.addEventListener('click', () => { if (!renderer.xr.isPresenting && state === 'play') renderer.domElement.requestPointerLock(); });
+addEventListener('mousemove', e => {
+    if (document.pointerLockElement !== renderer.domElement) return;
+    yaw -= e.movementX * 0.0025; pitch = Math.max(-1.5, Math.min(1.5, pitch - e.movementY * 0.0025));
+});
+function desktopMove(dt) {
+    camera.rotation.set(pitch, yaw, 0, 'YXZ');
+    const f = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+    const s = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+    const wish = V(-Math.sin(yaw) * f + Math.cos(yaw) * s, 0, -Math.cos(yaw) * f - Math.sin(yaw) * s);
+    if (wish.lengthSq() > 1) wish.normalize();
+    wish.multiplyScalar(keys.ShiftLeft ? 9 : 5.5);
+    const k = grounded ? Math.min(1, dt * 12) : Math.min(1, dt * 2);
+    vel.x += (wish.x - vel.x) * k; vel.z += (wish.z - vel.z) * k;
+    if (grounded && keys.Space) vel.y = 6;
+    vel.y = Math.max(vel.y - GRAVITY * dt, -14);
+    dolly.position.addScaledVector(vel, dt);
+    bodyConstraints(dt, true);
+}
+
+// ───────── main loop ─────────
+let state = 'menu', t = 0;
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+    const dt = Math.min(clock.getDelta(), 0.033); t += dt;
+    if (state === 'play') {
+        if (renderer.xr.isPresenting) vrMove(dt); else desktopMove(dt);
+        // collect gems you touch
+        for (const g of gems) {
+            if (g.found) continue;
+            const p = g.m.position;
+            let got = head.distanceTo(p) < 0.6;
+            for (const h of Object.values(hands)) if (h.ctrl && h.mesh.position.distanceTo(p) < 0.3) got = true;
+            if (got) {
+                g.found = true; g.m.visible = false; found++; chime(); drawCount();
+                for (const h of Object.values(hands)) buzz(h, 0.6, 60);
+                if (found === gems.length) showBanner('🎉 You found every gem!', 6);
+                else showBanner(`💎 ${found} / ${gems.length}`, 1.2);
+            }
+        }
+    }
+    for (const g of gems) if (!g.found) { g.m.rotation.y += dt * 1.5; g.m.position.y += Math.sin(t * 2 + g.ph) * 0.002; }
+    flag.rotation.y = Math.sin(t * 3) * 0.25;
+    if (bannerTimer > 0) { bannerTimer -= dt; if (bannerTimer <= 0) banner.style.display = 'none'; }
+    sky.position.copy(dolly.position);
+    renderer.render(scene, camera);
+});
+
+// ───────── menu ─────────
+const menu = document.getElementById('menu'), vrBtn = document.getElementById('vrBtn'), note = document.getElementById('note');
+const NO_VR = 'No VR headset found. Open this page in your headset\'s web browser to play in VR.';
+if (navigator.xr && navigator.xr.isSessionSupported) {
+    navigator.xr.isSessionSupported('immersive-vr').then(ok => {
+        vrBtn.disabled = !ok;
+        note.textContent = ok ? 'VR headset found! Clear some space around you first.' : NO_VR;
+    }).catch(() => { note.textContent = NO_VR; });
+} else note.textContent = NO_VR;
+
+function begin() { menu.classList.add('hidden'); state = 'play'; respawn(); }
+vrBtn.addEventListener('click', async () => {
+    initAudio();
+    try {
+        const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
+        renderer.xr.setReferenceSpaceType('local-floor');
+        await renderer.xr.setSession(session);
+        camera.rotation.set(0, 0, 0); hudEl.style.display = 'none';
+        begin();
+        session.addEventListener('end', () => {
+            camera.position.set(0, 1.6, 0); for (const h of Object.values(hands)) { h.mesh.visible = false; h.touch = false; }
+            state = 'menu'; menu.classList.remove('hidden');
+        });
+    } catch (err) { note.textContent = 'Couldn\'t start VR: ' + (err.message || err); }
+});
+document.getElementById('playBtn').addEventListener('click', () => {
+    initAudio(); begin(); hudEl.style.display = 'block';
+    renderer.domElement.requestPointerLock();
+});
+document.addEventListener('pointerlockchange', () => {
+    if (!document.pointerLockElement && state === 'play' && !renderer.xr.isPresenting) showBanner('Click to look around again', 2);
+});
+// test hook
+window.__tr = { dolly, vel, hands, pushOut, groundHeightAt, gems, get found() { return found; }, get grounded() { return grounded; } };
+</script>
+</body>
+</html>
